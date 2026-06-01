@@ -1,0 +1,7 @@
+# NCMG demo database — TimescaleDB with the curated demo data baked in.
+# On first container start, the official Postgres entrypoint runs everything in
+# /docker-entrypoint-initdb.d, so ncmg_demo.sql.gz auto-restores into $POSTGRES_DB.
+FROM timescale/timescaledb:2.14.2-pg16
+
+# Restore happens automatically on first boot (empty data dir).
+COPY db-init/ncmg_demo.sql.gz /docker-entrypoint-initdb.d/zz_ncmg_demo.sql.gz

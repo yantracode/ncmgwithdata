@@ -1,0 +1,213 @@
+# =============================================================================
+# NCMG — all-in-one, self-contained stack.
+#
+# One file brings up the WHOLE system on any machine:
+#   - db          : TimescaleDB with the demo data BAKED IN (auto-restores on
+#                   first boot — no manual dump/restore needed)
+#   - backend     : Node API, auto-connects to db over the internal network
+#   - frontend    : Angular UI
+#   - redis       : cache/queue
+#   - websocket   : realtime service
+#   - datainjection: MQTT/Mongo ingestion worker
+#   - emqx        : MQTT broker
+#
+# DEPLOY ANYWHERE:
+#   1. Set PUBLIC_HOST in .env to the IP/hostname the BROWSER uses to reach
+#      this machine (e.g. the server's LAN IP). Defaults to localhost.
+#   2. docker compose up -d
+#
+# No hardcoded 192.168.0.224 — services find each other by name on ncmg-net.
+# =============================================================================
+
+services:
+
+  # ---- Database: demo data baked into the image, auto-restored on first boot ----
+  db:
+    image: ${DB_IMAGE:-msmani/ncmg-db:demo}
+    container_name: ncmg_db
+    environment:
+      POSTGRES_USER: yantra
+      POSTGRES_PASSWORD: Y@ntra24x7
+      POSTGRES_DB: devncmg
+    volumes:
+      - ncmg_db_data:/var/lib/postgresql/data
+    ports:
+      # Optional host access for pgAdmin etc. Change if 5438 is taken.
+      - "${DB_PUBLISH_PORT:-5438}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U yantra -d devncmg"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    restart: always
+    networks: [ncmg-net]
+
+  # ---- Redis ----
+  redis:
+    image: redis:latest
+    container_name: ncmg_redis
+    restart: always
+    networks: [ncmg-net]
+
+  # ---- MQTT broker ----
+  emqx:
+    image: emqx/emqx:latest
+    container_name: ncmg_emqx
+    environment:
+      - EMQX_NAME=emqx
+      - EMQX_HOST=127.0.0.1
+      - EMQX_CLUSTER__DISCOVERY_STRATEGY=static
+      - EMQX_CLUSTER__STATIC__SEEDS=[emqx@127.0.0.1]
+    ports:
+      - "1883:1883"
+      - "8083:8083"
+      - "8084:8084"
+      - "8883:8883"
+      - "18083:18083"
+    restart: always
+    networks: [ncmg-net]
+
+  # ---- Node backend API (auto-connects to db by service name) ----
+  backend:
+    image: msmani/ncmg:v56
+    container_name: ncmg_backend
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      DB_USER: 'yantra'
+      DB_PASS: 'Y@ntra24x7'
+      DB_HOST: 'db'          # internal service name (was 192.168.0.224)
+      DB_PORT: '5432'        # internal port (was 5436)
+      DB_NAME: 'devncmg'
+      PORT: 7070
+      DOMAIN_NAME: "http://${PUBLIC_HOST:-localhost}:7071/"
+      TIME_ZONE_TWO_M: 05
+      TIME_ZONE_TWO_H: 11
+      SECERT_KEY: "684048b86969555feb445efdb279ac4d5ae533c0d401eedace44d51fec37f8a5766b279acae53"
+      TOKEN_SECRET: "684048b86969555feb445efdb279ac4d5ae533c0d401eedace44d51fec37f8a5766b279acae53"
+      EXPIRES_IN: "1d"
+      SEED: "true"
+      MQTT_HOST: 'emqx'      # internal service name (was 192.168.0.224)
+      MQTT_PORT: 1883
+    ports:
+      - "7071:7070"
+    volumes:
+      - ./uploads:/backend-app/uploads
+      - ./component_report:/backend-app/component_records
+      - ./shift_report:/backend-app/shift_records
+      - ./prn:/backend-app/prn
+      - ./prn:/backend-app/prnDynamic
+    restart: always
+    networks: [ncmg-net]
+
+  # ---- Angular frontend ----
+  frontend:
+    image: yogesan/ncmg-local:v.0.6
+    container_name: ncmg_frontend
+    depends_on:
+      - backend
+    environment:
+      # Browser-facing URLs -> must point at the deploy host (PUBLIC_HOST).
+      - SERVER_URL=http://${PUBLIC_HOST:-localhost}:7071/
+      - GRAFANA_URL=http://${PUBLIC_HOST:-localhost}:3000
+      - API_URL=${PUBLIC_HOST:-localhost}:7071/
+      - WEBSOCKET=ws://${PUBLIC_HOST:-localhost}:8080
+    ports:
+      - "80:80"
+    restart: always
+    networks: [ncmg-net]
+
+  # ---- Realtime websocket service ----
+  websocket:
+    image: msmani/ncmgso:v1
+    container_name: ncmg_websocket
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      USER_NAME: 'yantra'
+      PASSWORD: 'Y@ntra24x7'
+      HOST: 'db'             # internal service name
+      DB_PORT: '5432'
+      DATABASE: 'devncmg'
+      MQTT_HOST: 'emqx'
+      MQTT_PORT: 1883
+      API_URL: 'http://backend:7070/json_to_pdf'
+      API_TRIGGER: 'http://backend:7070'
+      # External MongoDB (MTLINKi) — NOT bundled. Set if you have one.
+      MONGO_USER: 'fanuc'
+      MONGO_PASSWORD: 'yantra24x7'
+      MONGO_HOST: '${MONGO_HOST:-mongo-not-configured}'
+      MONGO_PORT: 27017
+      MONGO_DB_NAME: 'MTLINKi'
+      COMPONENT_TOPIC: "component_data"
+      EVENT_TOPIC: "event"
+      MACHINE_STATUS: "machine_status"
+      COMPONENT_TOPIC1: "/cd"
+      EVENT_TOPIC1: "/e"
+      MACHINE_STATUS1: "/machine_status"
+      GET_COMPONENT: 'GetComponentWiseRecord'
+      LOGIN: 'UserLogin'
+      U_NAME: 'yantra@dmin.com'
+      U_PASS: 'Yantra@123#'
+      GET_GENERATE_PRN: 'PRNDataInjection'
+      LINUX_COMMAND: 'cd prn && cat'
+      wsUrl: 'ws://${PUBLIC_HOST:-localhost}:8080'
+    ports:
+      - "8080:8080"
+    restart: always
+    networks: [ncmg-net]
+
+  # ---- Data ingestion worker (MQTT/Mongo -> Postgres) ----
+  datainjection:
+    image: msmani/ncmgdi:v14
+    container_name: ncmg_datainjection
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      USER_NAME: 'yantra'
+      PASSWORD: 'Y@ntra24x7'
+      HOST: 'db'             # internal service name
+      DB_PORT: '5432'
+      DATABASE: 'devncmg'
+      MQTT_HOST: 'emqx'
+      MQTT_PORT: 1883
+      API_URL: 'http://backend:7070/json_to_pdf'
+      API_TRIGGER: 'http://backend:7070'
+      # External MongoDB (MTLINKi) — NOT bundled. Set if you have one.
+      MONGO_USER: 'fanuc'
+      MONGO_PASSWORD: 'yantra24x7'
+      MONGO_HOST: '${MONGO_HOST:-mongo-not-configured}'
+      MONGO_PORT: 27017
+      MONGO_DB_NAME: 'MTLINKi'
+      COMPONENT_TOPIC: "component_data"
+      EVENT_TOPIC: "event"
+      MACHINE_STATUS: "machine_status"
+      COMPONENT_TOPIC1: "/cd"
+      EVENT_TOPIC1: "/e"
+      MACHINE_STATUS1: "/machine_status"
+      GET_COMPONENT: 'GetComponentWiseRecord'
+      LOGIN: 'UserLogin'
+      U_NAME: 'yantra@dmin.com'
+      U_PASS: 'Yantra@123#'
+      GET_GENERATE_PRN: 'PRNDataInjection'
+      LINUX_COMMAND: 'cd prn && cat'
+      wsUrl: 'ws://${PUBLIC_HOST:-localhost}:8080'
+    restart: always
+    networks: [ncmg-net]
+
+volumes:
+  ncmg_db_data:
+
+networks:
+  ncmg-net:
+    driver: bridge
